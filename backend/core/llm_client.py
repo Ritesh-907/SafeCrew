@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -9,6 +10,21 @@ from dataclasses import dataclass
 import httpx
 
 from backend.config import Settings
+
+GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+FALLBACK_FLASH_MODELS = (
+    "gemini-flash-latest",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+)
+_EXCLUDED_MODEL_PARTS = ("tts", "image", "audio", "robotics", "embedding", "aqa", "imagen", "veo")
+
+# Cache resolved model per (configured_model, key_fingerprint) so 404 discovery runs at most once.
+_MODEL_RESOLUTION_CACHE: dict[tuple[str, str], str] = {}
 
 
 @dataclass(frozen=True)
@@ -27,6 +43,85 @@ def _strip_json_fences(raw_text: str) -> str:
     return text
 
 
+def _normalize_model_name(raw_model: str) -> str:
+    cleaned = (raw_model or "").strip()
+    if cleaned.startswith("models/"):
+        cleaned = cleaned[len("models/") :]
+    return cleaned or "gemini-flash-latest"
+
+
+def _key_fingerprint(api_key: str) -> str:
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12]
+
+
+def _extract_safe_error_message(resp: httpx.Response) -> str:
+    try:
+        err = resp.json().get("error", {})
+        msg = str(err.get("message", "") or "").strip()
+    except (ValueError, AttributeError):
+        msg = ""
+    if not msg:
+        return f"Gemini API returned error status {resp.status_code}."
+    sanitized = re.sub(r"AIza[0-9A-Za-z_-]{10,}", "[REDACTED]", msg)
+    return f"Gemini API error ({resp.status_code}): {sanitized[:220]}"
+
+
+def _discover_flash_candidates(
+    client: httpx.Client,
+    headers: dict[str, str],
+    failed_model: str,
+) -> list[str]:
+    """Query Google's /v1beta/models endpoint to find active generateContent Flash models for this key."""
+    available: list[str] = []
+    try:
+        resp = client.get(GEMINI_MODELS_URL, headers=headers)
+        if resp.status_code == 200:
+            for item in resp.json().get("models", []) or []:
+                methods = item.get("supportedGenerationMethods") or []
+                if "generateContent" not in methods:
+                    continue
+                name = _normalize_model_name(str(item.get("name", "")))
+                lower = name.lower()
+                if name == failed_model or any(bad in lower for bad in _EXCLUDED_MODEL_PARTS):
+                    continue
+                available.append(name)
+    except httpx.HTTPError:
+        available = []
+
+    if not available:
+        return [m for m in FALLBACK_FLASH_MODELS if m != failed_model]
+
+    ordered: list[str] = []
+    for preferred in FALLBACK_FLASH_MODELS:
+        if preferred in available and preferred not in ordered:
+            ordered.append(preferred)
+
+    # Next prefer any other flash text model returned by Google, newest name first.
+    other_flash = sorted(
+        (m for m in available if "flash" in m.lower() and m not in ordered),
+        reverse=True,
+    )
+    ordered.extend(other_flash)
+
+    # Final fallback: any other gemini text model returned by Google.
+    other_gemini = sorted(
+        (m for m in available if "gemini" in m.lower() and m not in ordered),
+        reverse=True,
+    )
+    ordered.extend(other_gemini)
+    return ordered[:4]
+
+
+def _post_generate_content(
+    client: httpx.Client,
+    model_name: str,
+    headers: dict[str, str],
+    payload: dict,
+) -> httpx.Response:
+    url = f"{GEMINI_MODELS_URL}/{model_name}:generateContent"
+    return client.post(url, headers=headers, json=payload)
+
+
 def call_gemini_json(
     system_prompt: str,
     user_prompt: str,
@@ -38,7 +133,10 @@ def call_gemini_json(
             "GEMINI_API_KEY is not configured on the server. Use Mock Mode or set GEMINI_API_KEY."
         )
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{settings.gemini_model}:generateContent"
+    configured_model = _normalize_model_name(settings.gemini_model)
+    cache_key = (configured_model, _key_fingerprint(settings.gemini_api_key))
+    active_model = _MODEL_RESOLUTION_CACHE.get(cache_key, configured_model)
+
     headers = {
         "Content-Type": "application/json",
         # Pass API key in header rather than URL query string so it never leaks in logs.
@@ -55,14 +153,25 @@ def call_gemini_json(
 
     try:
         with httpx.Client(timeout=25.0) as client:
-            resp = client.post(url, headers=headers, json=payload)
+            resp = _post_generate_content(client, active_model, headers, payload)
+
+            if resp.status_code == 404:
+                _MODEL_RESOLUTION_CACHE.pop(cache_key, None)
+                candidates = _discover_flash_candidates(client, headers, active_model)
+                for candidate in candidates:
+                    trial = _post_generate_content(client, candidate, headers, payload)
+                    if trial.status_code != 404:
+                        resp = trial
+                        if trial.status_code < 400:
+                            _MODEL_RESOLUTION_CACHE[cache_key] = candidate
+                        break
     except httpx.HTTPError as exc:
         raise RuntimeError(f"Could not reach Gemini API: {exc.__class__.__name__}") from exc
 
     if resp.status_code == 429:
         raise RuntimeError("Gemini API free-tier rate limit reached. Please retry in a minute or switch to Mock Mode.")
     if resp.status_code >= 400:
-        raise RuntimeError(f"Gemini API returned error status {resp.status_code}.")
+        raise RuntimeError(_extract_safe_error_message(resp))
 
     body = resp.json()
     try:
@@ -75,6 +184,8 @@ def call_gemini_json(
     except json.JSONDecodeError as exc:
         raise RuntimeError("Gemini response was not valid JSON.") from exc
 
+    if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
+        parsed = parsed[0]
     if not isinstance(parsed, dict):
         raise RuntimeError("Gemini response JSON must be an object.")
 

@@ -82,7 +82,7 @@ def get_settings() -> Settings:
         login_lockout_minutes=max(1, _int_env("LOGIN_LOCKOUT_MINUTES", 15)),
         default_agent_mode=mode,
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash",
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-flash-latest").strip() or "gemini-flash-latest",
         max_steps_per_goal=max(1, _int_env("MAX_STEPS_PER_GOAL", 10)),
         daily_step_limit_per_user=max(1, _int_env("DAILY_STEP_LIMIT_PER_USER", 50)),
         daily_live_llm_limit_per_user=max(1, _int_env("DAILY_LIVE_LLM_LIMIT_PER_USER", 20)),

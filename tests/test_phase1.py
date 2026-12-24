@@ -398,3 +398,62 @@ def test_daily_usage_limit_and_mocked_live_gemini_mode(tmp_path: Path) -> None:
         assert tc.post(f"/projects/{pid}/goals/{g_mock['id']}/step", headers=headers).status_code == 200
         hit_daily_cap = tc.post(f"/projects/{pid}/goals/{g_mock['id']}/step", headers=headers)
         assert hit_daily_cap.status_code == 429
+
+
+def test_gemini_404_auto_discovers_active_model(tmp_path: Path) -> None:
+    from backend.core.llm_client import _MODEL_RESOLUTION_CACHE, call_gemini_json
+
+    _MODEL_RESOLUTION_CACHE.clear()
+    settings = Settings(
+        database_url=f"sqlite:///{(tmp_path / 'm.db').as_posix()}",
+        session_secret_key="pytest-secret-key-at-least-32-characters-long",
+        session_ttl_hours=24,
+        max_login_attempts=5,
+        login_lockout_minutes=15,
+        default_agent_mode="live",
+        gemini_api_key="AIzaFakeKey1234567890",
+        gemini_model="models/gemini-2.5-flash",
+        max_steps_per_goal=10,
+        daily_step_limit_per_user=50,
+        daily_live_llm_limit_per_user=20,
+        max_file_size_bytes=102400,
+        max_files_per_project=50,
+        max_project_storage_bytes=2097152,
+        cors_origins=("http://localhost:5173",),
+        app_env="test",
+    )
+
+    resp_404 = MagicMock()
+    resp_404.status_code = 404
+    resp_404.json.return_value = {"error": {"message": "models/gemini-2.5-flash is not found"}}
+
+    models_list_resp = MagicMock()
+    models_list_resp.status_code = 200
+    models_list_resp.json.return_value = {
+        "models": [
+            {"name": "models/gemini-3.8-flash-tts", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]},
+        ]
+    }
+
+    resp_200 = MagicMock()
+    resp_200.status_code = 200
+    resp_200.json.return_value = {
+        "candidates": [
+            {"content": {"parts": [{"text": '{"thought":"ok","message":"hi","action_type":"finish","target":"","content":""}'}]}}
+        ],
+        "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 20},
+    }
+
+    with patch("backend.core.llm_client.httpx.Client") as mock_http_cls:
+        http_inst = mock_http_cls.return_value.__enter__.return_value
+        http_inst.post.side_effect = [resp_404, resp_200]
+        http_inst.get.return_value = models_list_resp
+
+        res = call_gemini_json("sys", "usr", settings)
+        assert res.data["action_type"] == "finish"
+        assert res.api_calls == 1
+        # Confirm second POST selected gemini-3.8-flash (skipping tts and retired model)
+        called_urls = [call.args[0] for call in http_inst.post.call_args_list]
+        assert called_urls[0].endswith("/models/gemini-2.5-flash:generateContent")
+        assert called_urls[1].endswith("/models/gemini-3.8-flash:generateContent")
