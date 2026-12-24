@@ -1,23 +1,23 @@
 # SafeCrew — Step-by-Step Free-Tier Deployment Guide
 
-This guide deploys **SafeCrew** using permanent free tiers (**\$0/month**):
-1. **Neon** — Hosted PostgreSQL (free tier, does NOT expire after 30 days unlike Render Postgres)
+Deploy **SafeCrew** on permanent free tiers (**\$0/month**):
+1. **Neon** — Hosted PostgreSQL (free tier, does NOT expire after 30 days)
 2. **Render** — FastAPI Backend Web Service (free tier)
-3. **Streamlit Community Cloud** — Streamlit Frontend (free tier)
+3. **Vercel** *(recommended)* or **Render Static Site** — React + Vite + Tailwind Frontend (free tier)
 
 > **Security Checklist:**
 > - Store `DATABASE_URL`, `SESSION_SECRET_KEY`, and optional `GEMINI_API_KEY` **only** in Render's server Environment Variables.
-> - Never commit `.env` or put real credentials inside `.env.example`.
-> - Never place DB credentials or `GEMINI_API_KEY` in Streamlit secrets.
+> - Never commit `.env`, `frontend/.env`, or real credentials inside `.env.example`.
+> - The React frontend only holds the public `VITE_API_URL` pointing to your FastAPI URL—zero database URLs or LLM keys.
 
 ---
 
 ## Step 1: Verify Git Hygiene & Push to GitHub
-1. Confirm `.env` and `*.db` do not appear in `git status`, and `.env.example` contains only placeholder text.
+1. Confirm `.env`, `frontend/.env`, `frontend/node_modules/`, `frontend/dist/`, and `*.db` do not appear in `git status`.
 2. Commit and push to GitHub:
    ```bash
    git add .
-   git commit -m "SafeCrew complete release"
+   git commit -m "SafeCrew React + FastAPI release"
    git push -u origin main
    ```
 
@@ -26,38 +26,42 @@ This guide deploys **SafeCrew** using permanent free tiers (**\$0/month**):
 ## Step 2: Create Hosted PostgreSQL on Neon (\$0)
 1. Sign in at [neon.tech](https://neon.tech) (no credit card required).
 2. Create a project named `safecrew` and copy the PostgreSQL connection string (`postgresql://...sslmode=require`).
-3. When FastAPI starts, `SQLAlchemy` automatically creates all tables (`users`, `user_sessions`, `login_attempts`, `daily_usage`, `projects`, `workspace_files`, `goals`, `goal_configs`, `tasks`, `messages`, `approvals`, `activity_log`, `agent_state`, `file_backups`).
+3. When FastAPI starts, SQLAlchemy automatically creates all required tables (`users`, `user_sessions`, `login_attempts`, `daily_usage`, `projects`, `workspace_files`, `goals`, `goal_configs`, `tasks`, `messages`, `approvals`, `activity_log`, `agent_state`, `file_backups`).
 
 ---
 
 ## Step 3: Deploy FastAPI Backend on Render (\$0)
-1. Sign in at [render.com](https://render.com) and create a **Web Service** connected to your GitHub repo (`render.yaml` is included).
-2. Settings:
+1. Sign in at [render.com](https://render.com) with GitHub and create a **Web Service** (`render.yaml` is included).
+2. Configure:
    - **Build Command**: `pip install -r requirements.txt`
    - **Start Command**: `uvicorn backend.main:app --host 0.0.0.0 --port $PORT`
    - **Instance Type**: **Free**
    - **Health Check Path**: `/health`
-3. Set **Environment Variables** in Render:
+3. Set **Environment Variables** on Render:
    - `APP_ENV` = `production`
    - `DATABASE_URL` = *(your Neon PostgreSQL connection string)*
    - `SESSION_SECRET_KEY` = *(output of `python -c "import secrets; print(secrets.token_urlsafe(48))"`) *
    - `DEFAULT_AGENT_MODE` = `mock`
-   - `GEMINI_API_KEY` = *(optional — leave blank to stay on 100% free Mock Mode)*
-   - `BACKEND_CORS_ORIGINS` = `https://<your-app>.streamlit.app`
+   - `GEMINI_API_KEY` = *(optional — leave blank for free Mock Mode)*
+   - `BACKEND_CORS_ORIGINS` = `https://<your-vercel-app>.vercel.app` *(update with your exact frontend URL after Step 4)*
 4. Confirm `https://<your-render-service>.onrender.com/health` returns `{"status":"ok","database":"connected",...}`.
 
-> **Cold-Start Note:** Render free web services sleep after 15 minutes of inactivity and take ~30–60 seconds to wake up. Hit `/health` right before starting a live demo!
+> **Cold-Start Note:** Render free web services sleep after 15 minutes of inactivity and take ~30–60 seconds to wake up on the first request.
 
 ---
 
-## Step 4: Deploy Streamlit Frontend on Streamlit Community Cloud (\$0)
-1. Sign in at [share.streamlit.io](https://share.streamlit.io) with GitHub.
-2. Click **New app** → select your repository → **Main file path**: `frontend/app.py`.
-3. Under **Advanced settings → Secrets**, set ONLY:
-   ```toml
-   BACKEND_URL = "https://<your-render-service>.onrender.com"
-   ```
-4. Deploy and copy your `.streamlit.app` URL back into `BACKEND_CORS_ORIGINS` on Render.
+## Step 4: Deploy React + Vite Frontend on Vercel (\$0)
+1. Sign in at [vercel.com](https://vercel.com) with GitHub and click **Add New → Project**.
+2. Import your `safecrew` repository and set:
+   - **Root Directory**: `frontend`
+   - **Framework Preset**: `Vite`
+   - **Build Command**: `npm run build`
+   - **Output Directory**: `dist`
+3. Add **Environment Variable** in Vercel (public frontend variable only):
+   - `VITE_API_URL` = `https://<your-render-service>.onrender.com`
+4. Click **Deploy**. Copy your live `https://<your-app>.vercel.app` URL into **`BACKEND_CORS_ORIGINS`** on Render and save (if supporting multiple origins, separate with commas: `https://<your-app>.vercel.app,http://localhost:5173`).
+
+> **Alternative (Render Static Site, \$0):** On Render choose **New + → Static Site**, Root Directory `frontend`, Build Command `npm install && npm run build`, Publish Directory `dist`, and set `VITE_API_URL=https://<your-render-service>.onrender.com`.
 
 ---
 
