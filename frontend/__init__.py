@@ -1,0 +1,1 @@
+"""SafeCrew Streamlit frontend package."""

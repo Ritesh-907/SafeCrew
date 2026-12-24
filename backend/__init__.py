@@ -1,0 +1,1 @@
+"""SafeCrew FastAPI backend package."""

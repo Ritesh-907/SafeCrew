@@ -1,0 +1,29 @@
+# Environment & secrets (NEVER commit .env)
+.env
+.env.*
+!.env.example
+
+# Local SQLite databases & scratch data
+*.db
+*.sqlite
+*.sqlite3
+data/
+workspace/
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Streamlit secrets
+.streamlit/secrets.toml
+
+# Editor & OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
