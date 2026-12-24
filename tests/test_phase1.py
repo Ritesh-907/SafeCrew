@@ -457,3 +457,60 @@ def test_gemini_404_auto_discovers_active_model(tmp_path: Path) -> None:
         called_urls = [call.args[0] for call in http_inst.post.call_args_list]
         assert called_urls[0].endswith("/models/gemini-2.5-flash:generateContent")
         assert called_urls[1].endswith("/models/gemini-3.8-flash:generateContent")
+
+
+def test_gemini_503_falls_back_to_flash_lite(tmp_path: Path) -> None:
+    from backend.core.llm_client import _MODEL_RESOLUTION_CACHE, call_gemini_json
+
+    _MODEL_RESOLUTION_CACHE.clear()
+    settings = Settings(
+        database_url=f"sqlite:///{(tmp_path / 'm503.db').as_posix()}",
+        session_secret_key="pytest-secret-key-at-least-32-characters-long",
+        session_ttl_hours=24,
+        max_login_attempts=5,
+        login_lockout_minutes=15,
+        default_agent_mode="live",
+        gemini_api_key="AIzaFakeKey503Fallback",
+        gemini_model="gemini-flash-latest",
+        max_steps_per_goal=10,
+        daily_step_limit_per_user=50,
+        daily_live_llm_limit_per_user=20,
+        max_file_size_bytes=102400,
+        max_files_per_project=50,
+        max_project_storage_bytes=2097152,
+        cors_origins=("http://localhost:5173",),
+        app_env="test",
+    )
+
+    resp_503 = MagicMock()
+    resp_503.status_code = 503
+    resp_503.json.return_value = {"error": {"message": "This model is currently experiencing high demand."}}
+
+    models_list_resp = MagicMock()
+    models_list_resp.status_code = 200
+    models_list_resp.json.return_value = {
+        "models": [
+            {"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+        ]
+    }
+
+    resp_200 = MagicMock()
+    resp_200.status_code = 200
+    resp_200.json.return_value = {
+        "candidates": [
+            {"content": {"parts": [{"text": '{"thought":"ok","message":"hi","action_type":"finish","target":"","content":""}'}]}}
+        ],
+        "usageMetadata": {"promptTokenCount": 30, "candidatesTokenCount": 10},
+    }
+
+    with patch("backend.core.llm_client.httpx.Client") as mock_http_cls:
+        http_inst = mock_http_cls.return_value.__enter__.return_value
+        http_inst.post.side_effect = [resp_503, resp_200]
+        http_inst.get.return_value = models_list_resp
+
+        res = call_gemini_json("sys", "usr", settings)
+        assert res.data["action_type"] == "finish"
+        called_urls = [call.args[0] for call in http_inst.post.call_args_list]
+        assert called_urls[0].endswith("/models/gemini-flash-latest:generateContent")
+        assert called_urls[1].endswith("/models/gemini-3.5-flash-lite:generateContent")

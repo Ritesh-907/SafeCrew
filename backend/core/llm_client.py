@@ -70,6 +70,7 @@ def _discover_flash_candidates(
     client: httpx.Client,
     headers: dict[str, str],
     failed_model: str,
+    prefer_lite: bool = False,
 ) -> list[str]:
     """Query Google's /v1beta/models endpoint to find active generateContent Flash models for this key."""
     available: list[str] = []
@@ -89,9 +90,16 @@ def _discover_flash_candidates(
         available = []
 
     if not available:
-        return [m for m in FALLBACK_FLASH_MODELS if m != failed_model]
+        fallback = [m for m in FALLBACK_FLASH_MODELS if m != failed_model]
+        if prefer_lite:
+            fallback.sort(key=lambda m: 0 if "lite" in m.lower() else 1)
+        return fallback
 
     ordered: list[str] = []
+    if prefer_lite:
+        lite_models = sorted((m for m in available if "lite" in m.lower()), reverse=True)
+        ordered.extend(lite_models)
+
     for preferred in FALLBACK_FLASH_MODELS:
         if preferred in available and preferred not in ordered:
             ordered.append(preferred)
@@ -155,15 +163,25 @@ def call_gemini_json(
         with httpx.Client(timeout=25.0) as client:
             resp = _post_generate_content(client, active_model, headers, payload)
 
-            if resp.status_code == 404:
-                _MODEL_RESOLUTION_CACHE.pop(cache_key, None)
-                candidates = _discover_flash_candidates(client, headers, active_model)
+            if resp.status_code in {404, 500, 502, 503, 504}:
+                original_status = resp.status_code
+                if original_status == 404:
+                    _MODEL_RESOLUTION_CACHE.pop(cache_key, None)
+                candidates = _discover_flash_candidates(
+                    client,
+                    headers,
+                    active_model,
+                    prefer_lite=(original_status >= 500),
+                )
                 for candidate in candidates:
                     trial = _post_generate_content(client, candidate, headers, payload)
-                    if trial.status_code != 404:
+                    if trial.status_code < 400:
                         resp = trial
-                        if trial.status_code < 400:
+                        if original_status == 404:
                             _MODEL_RESOLUTION_CACHE[cache_key] = candidate
+                        break
+                    if trial.status_code not in {404, 500, 502, 503, 504}:
+                        resp = trial
                         break
     except httpx.HTTPError as exc:
         raise RuntimeError(f"Could not reach Gemini API: {exc.__class__.__name__}") from exc
