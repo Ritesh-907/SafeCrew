@@ -155,34 +155,48 @@ def call_gemini_json(
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
         "generationConfig": {
             "temperature": 0.2,
+            "maxOutputTokens": 1500,
             "responseMimeType": "application/json",
         },
     }
 
+    timeout = httpx.Timeout(connect=10.0, read=25.0, write=10.0, pool=10.0)
     try:
-        with httpx.Client(timeout=25.0) as client:
-            resp = _post_generate_content(client, active_model, headers, payload)
+        with httpx.Client(timeout=timeout) as client:
+            resp: httpx.Response | None = None
+            timed_out = False
+            try:
+                resp = _post_generate_content(client, active_model, headers, payload)
+            except httpx.TimeoutException:
+                timed_out = True
 
-            if resp.status_code in {404, 500, 502, 503, 504}:
-                original_status = resp.status_code
-                if original_status == 404:
+            needs_fallback = timed_out or (resp is not None and resp.status_code in {404, 500, 502, 503, 504})
+            if needs_fallback:
+                original_status = resp.status_code if resp is not None else 504
+                if original_status == 404 or timed_out:
                     _MODEL_RESOLUTION_CACHE.pop(cache_key, None)
                 candidates = _discover_flash_candidates(
                     client,
                     headers,
                     active_model,
-                    prefer_lite=(original_status >= 500),
+                    prefer_lite=(timed_out or original_status >= 500),
                 )
                 for candidate in candidates:
-                    trial = _post_generate_content(client, candidate, headers, payload)
+                    try:
+                        trial = _post_generate_content(client, candidate, headers, payload)
+                    except httpx.TimeoutException:
+                        continue
                     if trial.status_code < 400:
                         resp = trial
-                        if original_status == 404:
+                        if original_status == 404 or timed_out:
                             _MODEL_RESOLUTION_CACHE[cache_key] = candidate
                         break
                     if trial.status_code not in {404, 500, 502, 503, 504}:
                         resp = trial
                         break
+
+            if resp is None:
+                raise RuntimeError("Gemini API timed out across available Flash models. Please retry or use Step/Mock mode.")
     except httpx.HTTPError as exc:
         raise RuntimeError(f"Could not reach Gemini API: {exc.__class__.__name__}") from exc
 

@@ -194,6 +194,14 @@ function WorkspaceShell() {
     }
   };
 
+  const stepGoalLoop = async (pid: number, initialGoal: Goal) => {
+    let current = initialGoal;
+    while (current.status === "running" && current.steps_used < current.max_steps) {
+      current = await api.stepGoal(pid, current.id);
+      await Promise.all([refreshProjectData(pid), refreshMessages(pid, current.id)]);
+    }
+  };
+
   const handleStartGoal = async (opts: {
     prompt: string;
     mode: "mock" | "live";
@@ -205,9 +213,21 @@ function WorkspaceShell() {
     setGlobalError(null);
     setIsBusy(true);
     try {
-      const created = await api.createGoal(selectedProjectId, opts);
-      setSelectedGoalId(created.id);
-      await Promise.all([refreshProjectData(selectedProjectId), refreshMessages(selectedProjectId, created.id)]);
+      // In Live mode, step one API call per HTTP request so slow LLM turns stream incrementally and avoid proxy timeouts.
+      if (opts.mode === "live" && opts.auto_run) {
+        const created = await api.createGoal(selectedProjectId, { ...opts, auto_run: false });
+        setSelectedGoalId(created.id);
+        await Promise.all([refreshProjectData(selectedProjectId), refreshMessages(selectedProjectId, created.id)]);
+        try {
+          await stepGoalLoop(selectedProjectId, created);
+        } catch (err) {
+          setGlobalError(err instanceof ApiError ? err.message : "Live step paused due to an API error.");
+        }
+      } else {
+        const created = await api.createGoal(selectedProjectId, opts);
+        setSelectedGoalId(created.id);
+        await Promise.all([refreshProjectData(selectedProjectId), refreshMessages(selectedProjectId, created.id)]);
+      }
     } finally {
       setIsBusy(false);
     }
@@ -235,11 +255,15 @@ function WorkspaceShell() {
     setGlobalError(null);
     setIsBusy(true);
     try {
-      await api.runGoal(selectedProjectId, selectedGoalId);
-      await Promise.all([
-        refreshProjectData(selectedProjectId),
-        refreshMessages(selectedProjectId, selectedGoalId),
-      ]);
+      if (activeGoal?.mode === "live") {
+        await stepGoalLoop(selectedProjectId, activeGoal);
+      } else {
+        await api.runGoal(selectedProjectId, selectedGoalId);
+        await Promise.all([
+          refreshProjectData(selectedProjectId),
+          refreshMessages(selectedProjectId, selectedGoalId),
+        ]);
+      }
     } catch (err) {
       setGlobalError(err instanceof ApiError ? err.message : "Goal run failed.");
     } finally {
