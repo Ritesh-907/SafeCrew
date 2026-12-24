@@ -62,6 +62,7 @@ def evaluate_action(
     content: str = "",
     step_num: int = 1,
     settings: Settings | None = None,
+    override_frozen: bool | None = None,
 ) -> FirewallVerdict:
     """Evaluate a proposed agent action against all deterministic security policies."""
     role = (agent_role or "").strip().lower()
@@ -70,21 +71,29 @@ def evaluate_action(
     max_file_bytes = settings.max_file_size_bytes if settings else 102400
 
     # 1. Frozen-agent check
-    state = (
-        db.query(AgentState)
-        .filter(
-            AgentState.user_id == user_id,
-            AgentState.project_id == project_id,
-            AgentState.agent_role == role,
-        )
-        .first()
-    )
-    if state and state.frozen:
+    if override_frozen is True:
         return FirewallVerdict(
             decision="BLOCK",
-            reason=f"Agent '{role}' is frozen ({state.freeze_reason or 'security alert'}). User must unfreeze first.",
+            reason=f"Agent '{role}' is frozen (simulated security alert). User must unfreeze first.",
             normalized_target=target,
         )
+
+    if override_frozen is None:
+        state = (
+            db.query(AgentState)
+            .filter(
+                AgentState.user_id == user_id,
+                AgentState.project_id == project_id,
+                AgentState.agent_role == role,
+            )
+            .first()
+        )
+        if state and state.frozen:
+            return FirewallVerdict(
+                decision="BLOCK",
+                reason=f"Agent '{role}' is frozen ({state.freeze_reason or 'security alert'}). User must unfreeze first.",
+                normalized_target=target,
+            )
 
     # 2. Step limit check
     if step_num > max_steps:
@@ -117,8 +126,28 @@ def evaluate_action(
             normalized_target=target,
         )
 
-    # 5. Non-file actions
-    if action in {"finish", "create_task", "move_task", "challenge", "approve_review"}:
+    # 5. Non-file actions (with strict separation-of-duties checks on task transitions)
+    if action == "move_task":
+        target_status = (content or "").strip().lower()
+        if role == "planner" and target_status not in {"", "todo"}:
+            return FirewallVerdict(
+                decision="BLOCK",
+                reason="Planner can only place tasks into 'todo'.",
+                normalized_target=target,
+            )
+        if role == "builder" and target_status == "done":
+            return FirewallVerdict(
+                decision="BLOCK",
+                reason="Builder cannot mark tasks 'done' directly; tasks must go through 'review'.",
+                normalized_target=target,
+            )
+        return FirewallVerdict(
+            decision="ALLOW",
+            reason=f"Action 'move_task' to '{target_status or 'next'}' permitted for '{role}'.",
+            normalized_target=target,
+        )
+
+    if action in {"finish", "create_task", "challenge", "approve_review"}:
         return FirewallVerdict(
             decision="ALLOW",
             reason=f"Action '{action}' permitted for role '{role}'.",

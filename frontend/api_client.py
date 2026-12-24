@@ -88,11 +88,25 @@ class SafeCrewClient:
     def list_goals(self, project_id: int) -> list[dict]:
         return self._request("GET", f"/projects/{project_id}/goals")
 
-    def create_goal(self, project_id: int, prompt: str, mode: str, auto_run: bool = False) -> dict:
+    def create_goal(
+        self,
+        project_id: int,
+        prompt: str,
+        mode: str,
+        auto_run: bool = False,
+        workflow: str = "team",
+        simulate_challenge: bool = False,
+    ) -> dict:
         return self._request(
             "POST",
             f"/projects/{project_id}/goals",
-            json={"prompt": prompt, "mode": mode, "auto_run": auto_run},
+            json={
+                "prompt": prompt,
+                "mode": mode,
+                "workflow": workflow,
+                "simulate_challenge": simulate_challenge,
+                "auto_run": auto_run,
+            },
         )
 
     def step_goal(self, project_id: int, goal_id: int) -> dict:
@@ -113,6 +127,71 @@ class SafeCrewClient:
             f"/projects/{project_id}/approvals/{approval_id}/decide",
             json={"decision": decision, "user_note": user_note},
         )
+
+    def decide_challenge(self, project_id: int, approval_id: int, decision: str, user_note: str = "") -> dict:
+        return self._request(
+            "POST",
+            f"/projects/{project_id}/challenges/{approval_id}/decide",
+            json={"decision": decision, "user_note": user_note},
+        )
+
+    def list_tasks(self, project_id: int, goal_id: int | None = None) -> list[dict]:
+        params = {"goal_id": goal_id} if goal_id is not None else None
+        return self._request("GET", f"/projects/{project_id}/tasks", params=params)
+
+    def create_task(self, project_id: int, title: str, description: str = "", target_file: str = "") -> dict:
+        return self._request(
+            "POST",
+            f"/projects/{project_id}/tasks",
+            json={"title": title, "description": description, "target_file": target_file},
+        )
+
+    def get_standup(self, project_id: int) -> dict:
+        return self._request("GET", f"/projects/{project_id}/standup")
+
+    def list_backups(self, project_id: int) -> list[dict]:
+        return self._request("GET", f"/projects/{project_id}/backups")
+
+    def undo_backup(self, project_id: int, backup_id: int) -> dict:
+        return self._request("POST", f"/projects/{project_id}/backups/{backup_id}/undo")
+
+    def list_decoys(self, project_id: int) -> list[dict]:
+        return self._request("GET", f"/projects/{project_id}/decoys")
+
+    def create_decoy(self, project_id: int, rel_path: str, honeypot_content: str) -> dict:
+        return self._request(
+            "POST",
+            f"/projects/{project_id}/decoys",
+            json={"rel_path": rel_path, "honeypot_content": honeypot_content},
+        )
+
+    def seed_decoys(self, project_id: int) -> list[dict]:
+        return self._request("POST", f"/projects/{project_id}/decoys/seed")
+
+    def delete_decoy(self, project_id: int, decoy_id: int) -> dict:
+        return self._request("DELETE", f"/projects/{project_id}/decoys/{decoy_id}")
+
+    def list_agents(self, project_id: int) -> list[dict]:
+        return self._request("GET", f"/projects/{project_id}/agents")
+
+    def unfreeze_agent(self, project_id: int, agent_role: str) -> dict:
+        return self._request("POST", f"/projects/{project_id}/agents/{agent_role}/unfreeze")
+
+    def verify_logs(self, project_id: int) -> dict:
+        return self._request("GET", f"/projects/{project_id}/logs/verify")
+
+    def tamper_demo(self, project_id: int, tamper_mode: str = "edit") -> dict:
+        return self._request("POST", f"/projects/{project_id}/logs/tamper-demo", params={"tamper_mode": tamper_mode})
+
+    def get_replay(self, project_id: int, goal_id: int | None = None) -> list[dict]:
+        params = {"goal_id": goal_id} if goal_id is not None else None
+        return self._request("GET", f"/projects/{project_id}/replay", params=params)
+
+    def get_dashboard(self, project_id: int) -> dict:
+        return self._request("GET", f"/projects/{project_id}/dashboard")
+
+    def run_attacks(self, project_id: int) -> dict:
+        return self._request("POST", f"/projects/{project_id}/attacks/run")
 
     def list_logs(self, project_id: int) -> list[dict]:
         return self._request("GET", f"/projects/{project_id}/logs")

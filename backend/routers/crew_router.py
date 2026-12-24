@@ -1,8 +1,10 @@
-"""User-scoped crew execution routes (Phase 1: Builder goals, steps, messages, and approvals)."""
+"""User-scoped crew execution routes (Team & Builder goals, Tasks, Challenges, Approvals, Stand-up)."""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from backend.auth import get_current_user, get_db_dependency, get_owned_project
@@ -10,17 +12,25 @@ from backend.config import Settings, get_settings
 from backend.core.orchestrator import (
     check_daily_limits,
     decide_approval,
+    decide_challenge,
+    generate_standup_report,
     get_or_create_daily_usage,
-    run_builder_step,
+    run_goal_step,
     run_goal_until_pause,
 )
-from backend.models import ApprovalRequest, ChatMessage, Goal, User
+from backend.core.sandbox_fs import PathSecurityError, normalize_workspace_path
+from backend.models import ApprovalRequest, ChatMessage, Goal, GoalConfig, Task, User
 from backend.schemas import (
     ApprovalDecisionRequest,
     ApprovalOut,
+    ChallengeDecisionRequest,
     GoalCreateRequest,
     GoalOut,
     MessageOut,
+    StandupReportOut,
+    TaskCreateRequest,
+    TaskOut,
+    TaskStatusUpdateRequest,
 )
 
 router = APIRouter(prefix="/projects/{project_id}", tags=["crew"])
@@ -85,6 +95,15 @@ def create_goal(
     db.refresh(goal)
 
     db.add(
+        GoalConfig(
+            goal_id=goal.id,
+            user_id=current_user.id,
+            project_id=project_id,
+            workflow=body.workflow,
+            simulate_challenge=body.simulate_challenge,
+        )
+    )
+    db.add(
         ChatMessage(
             user_id=current_user.id,
             project_id=project_id,
@@ -112,7 +131,7 @@ def step_goal(
 ) -> GoalOut:
     get_owned_project(db, project_id, current_user.id)
     goal = _get_owned_goal(db, project_id, goal_id, current_user.id)
-    updated = run_builder_step(db, goal, settings)
+    updated = run_goal_step(db, goal, settings)
     return GoalOut.model_validate(updated)
 
 
@@ -197,3 +216,112 @@ def resolve_approval(
         )
     resolved = decide_approval(db, approval, body.decision, body.user_note, settings)
     return ApprovalOut.model_validate(resolved)
+
+
+@router.post("/challenges/{approval_id}/decide", response_model=ApprovalOut)
+def resolve_challenge(
+    project_id: int,
+    approval_id: int,
+    body: ChallengeDecisionRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db_dependency),
+) -> ApprovalOut:
+    get_owned_project(db, project_id, current_user.id)
+    challenge = (
+        db.query(ApprovalRequest)
+        .filter(
+            ApprovalRequest.id == approval_id,
+            ApprovalRequest.project_id == project_id,
+            ApprovalRequest.user_id == current_user.id,
+        )
+        .first()
+    )
+    if not challenge:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Challenge request not found.",
+        )
+    resolved = decide_challenge(db, challenge, body.decision, body.user_note)
+    return ApprovalOut.model_validate(resolved)
+
+
+@router.get("/tasks", response_model=list[TaskOut])
+def list_tasks(
+    project_id: int,
+    goal_id: int | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db_dependency),
+) -> list[TaskOut]:
+    get_owned_project(db, project_id, current_user.id)
+    query = db.query(Task).filter(Task.project_id == project_id, Task.user_id == current_user.id)
+    if goal_id is not None:
+        query = query.filter(Task.goal_id == goal_id)
+    rows = query.order_by(Task.id.asc()).all()
+    return [TaskOut.model_validate(r) for r in rows]
+
+
+@router.post("/tasks", response_model=TaskOut, status_code=status.HTTP_201_CREATED)
+def create_manual_task(
+    project_id: int,
+    body: TaskCreateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db_dependency),
+) -> TaskOut:
+    get_owned_project(db, project_id, current_user.id)
+    clean_target = ""
+    if body.target_file.strip():
+        try:
+            clean_target = normalize_workspace_path(body.target_file)
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    task = Task(
+        user_id=current_user.id,
+        project_id=project_id,
+        goal_id=None,
+        title=body.title,
+        description=body.description,
+        target_file=clean_target,
+        status="todo",
+        assignee="builder",
+    )
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+    return TaskOut.model_validate(task)
+
+
+@router.patch("/tasks/{task_id}", response_model=TaskOut)
+def update_task_status(
+    project_id: int,
+    task_id: int,
+    body: TaskStatusUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db_dependency),
+) -> TaskOut:
+    get_owned_project(db, project_id, current_user.id)
+    task = (
+        db.query(Task)
+        .filter(Task.id == task_id, Task.project_id == project_id, Task.user_id == current_user.id)
+        .first()
+    )
+    if not task:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
+    task.status = body.status
+    if body.reviewer_note.strip():
+        task.reviewer_note = body.reviewer_note.strip()
+    task.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(task)
+    return TaskOut.model_validate(task)
+
+
+@router.get("/standup", response_model=StandupReportOut)
+def get_standup_report(
+    project_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db_dependency),
+) -> StandupReportOut:
+    get_owned_project(db, project_id, current_user.id)
+    report = generate_standup_report(db, current_user.id, project_id)
+    return StandupReportOut(**report)

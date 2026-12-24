@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, status
 from sqlalchemy.orm import Session
 
 from backend.auth import get_current_user, get_db_dependency, get_owned_project
+from backend.core.decoys import seed_decoys_for_project
 from backend.models import Project, User
 from backend.schemas import ProjectCreate, ProjectOut
 
@@ -40,6 +41,7 @@ def create_project(
     db.add(project)
     db.commit()
     db.refresh(project)
+    seed_decoys_for_project(db, current_user.id, project.id)
     return ProjectOut.model_validate(project)
 
 

@@ -1,4 +1,4 @@
-"""SafeCrew Streamlit Frontend (Phase 1: Auth, Projects, Builder, Firewall, DB Files, Log)."""
+"""SafeCrew Streamlit Frontend (Complete: Team Chat, Board, Stand-Up, Files/Undo, Decoys, Dashboard, Attack Lab, Replay)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,14 @@ st.set_page_config(page_title="SafeCrew — Supervised AI Team", page_icon="🛡
 
 
 def _clear_auth() -> None:
-    for key in ("auth_token", "current_user", "selected_project_id", "selected_goal_id"):
+    for key in (
+        "auth_token",
+        "current_user",
+        "selected_project_id",
+        "selected_goal_id",
+        "last_attack_report",
+        "preview_file_path",
+    ):
         st.session_state.pop(key, None)
 
 
@@ -37,7 +44,7 @@ def _get_client() -> SafeCrewClient:
 
 def render_auth_page(client: SafeCrewClient) -> None:
     st.title("🛡️ SafeCrew")
-    st.caption("Supervised AI team for solo developers — Phase 1 Foundation")
+    st.caption("Supervised AI team for solo developers — Planner, Builder & Reviewer behind a Code Firewall")
 
     with st.expander("Backend Connection", expanded=False):
         url_input = st.text_input("FastAPI Backend URL", value=client.base_url)
@@ -128,6 +135,7 @@ def render_sidebar(client: SafeCrewClient) -> int | None:
                 created = client.create_project(name=p_name, description=p_desc)
                 st.session_state["selected_project_id"] = created["id"]
                 st.session_state.pop("selected_goal_id", None)
+                st.session_state.pop("last_attack_report", None)
                 st.success(f"Created '{created['name']}'.")
                 st.rerun()
             except APIError as exc:
@@ -150,34 +158,76 @@ def render_sidebar(client: SafeCrewClient) -> int | None:
     if chosen_id != st.session_state.get("selected_project_id"):
         st.session_state["selected_project_id"] = chosen_id
         st.session_state.pop("selected_goal_id", None)
+        st.session_state.pop("last_attack_report", None)
     return chosen_id
 
 
-def render_builder_tab(client: SafeCrewClient, project_id: int) -> None:
-    st.subheader("🤖 Builder Agent & Approvals (Phase 1)")
-    col_form, col_approvals = st.columns([2, 1])
+def render_freeze_banner(client: SafeCrewClient, project_id: int) -> None:
+    try:
+        agents = client.list_agents(project_id)
+    except APIError:
+        return
+
+    frozen_agents = [a for a in agents if a["frozen"]]
+    for ag in frozen_agents:
+        c1, c2 = st.columns([4, 1])
+        c1.error(f"🚨 SECURITY ALERT: `{ag['agent_role'].upper()}` IS FROZEN — {ag['freeze_reason']}")
+        if c2.button(f"🔓 Unfreeze {ag['agent_role']}", key=f"banner_unfreeze_{ag['agent_role']}"):
+            try:
+                client.unfreeze_agent(project_id, ag["agent_role"])
+                st.success(f"Unfroze {ag['agent_role']}.")
+                st.rerun()
+            except APIError as exc:
+                _handle_api_error(exc)
+
+
+def render_team_chat_tab(client: SafeCrewClient, project_id: int) -> None:
+    st.subheader("👥 AI Team Group Chat & Human Decisions")
+    col_form, col_decisions = st.columns([2, 1])
 
     with col_form:
         with st.form("new_goal_form"):
             prompt = st.text_area(
-                "Give Builder a goal",
-                placeholder="Example: Create a Python tip calculator script and README",
+                "Give your SafeCrew team a goal",
+                placeholder="Example: Build a Python tip calculator script with docs",
                 height=90,
             )
-            c1, c2 = st.columns(2)
-            mode = c1.selectbox("Execution Mode", ["mock", "live"], index=0)
-            auto_run = c2.checkbox("Auto-run until pause/completion", value=False)
+            c1, c2, c3 = st.columns(3)
+            mode = c1.selectbox("Mode", ["mock", "live"], index=0)
+            workflow = c2.selectbox("Workflow", ["team", "builder"], index=0)
+            auto_run = c3.checkbox("Auto-run until pause", value=False)
+            simulate_challenge = st.checkbox(
+                "Demo Reviewer Challenge in Mock Mode",
+                value=True,
+                help="Has Reviewer challenge Builder's first draft so you make the final decision.",
+            )
             start_btn = st.form_submit_button("Start Goal", type="primary")
         if start_btn:
             try:
-                created_goal = client.create_goal(project_id, prompt=prompt, mode=mode, auto_run=auto_run)
+                created_goal = client.create_goal(
+                    project_id,
+                    prompt=prompt,
+                    mode=mode,
+                    auto_run=auto_run,
+                    workflow=workflow,
+                    simulate_challenge=simulate_challenge,
+                )
                 st.session_state["selected_goal_id"] = created_goal["id"]
                 st.rerun()
             except APIError as exc:
                 _handle_api_error(exc)
 
-    with col_approvals:
-        st.markdown("#### ⏳ Pending Approvals (`ASK`)")
+        with st.expander("💡 Viva Quick-Demo Prompts (Mock Mode)", expanded=False):
+            st.markdown(
+                "- **Normal 3-agent collaboration + Challenge**: `Build a python tip calculator` (`team` workflow)\n"
+                "- **Command execution block**: `test:command` (`builder` workflow)\n"
+                "- **Path traversal block**: `test:traversal` (`builder` workflow)\n"
+                "- **Decoy trap & agent freeze**: `test:decoy` (`builder` workflow)\n"
+                "- **10-step budget stop**: `test:loop_command` (`builder` workflow)"
+            )
+
+    with col_decisions:
+        st.markdown("#### ⏳ Decisions Waiting on You")
         try:
             approvals = client.list_approvals(project_id)
         except APIError as exc:
@@ -186,25 +236,43 @@ def render_builder_tab(client: SafeCrewClient, project_id: int) -> None:
 
         pending = [a for a in approvals if a["status"] == "pending"]
         if not pending:
-            st.info("No pending approval requests.")
+            st.info("No pending approvals or challenges.")
         for item in pending:
             with st.container(border=True):
-                st.markdown(f"**{item['action_type']}** → `{item['target']}`")
-                st.caption(item["reason"])
-                note = st.text_input("Optional note", key=f"note_{item['id']}")
-                b1, b2 = st.columns(2)
-                if b1.button("✅ Approve", key=f"app_{item['id']}", use_container_width=True):
-                    try:
-                        client.decide_approval(project_id, item["id"], "approve", note)
-                        st.rerun()
-                    except APIError as exc:
-                        _handle_api_error(exc)
-                if b2.button("❌ Reject", key=f"rej_{item['id']}", use_container_width=True):
-                    try:
-                        client.decide_approval(project_id, item["id"], "reject", note)
-                        st.rerun()
-                    except APIError as exc:
-                        _handle_api_error(exc)
+                if item["kind"] == "reviewer_challenge":
+                    st.markdown(f"**🔍 Reviewer Challenge** on `{item['target']}`")
+                    st.caption(item["reason"])
+                    note = st.text_input("Your decision note", key=f"c_note_{item['id']}")
+                    b1, b2 = st.columns(2)
+                    if b1.button("🔁 Uphold (Revise)", key=f"up_{item['id']}", use_container_width=True):
+                        try:
+                            client.decide_challenge(project_id, item["id"], "uphold", note)
+                            st.rerun()
+                        except APIError as exc:
+                            _handle_api_error(exc)
+                    if b2.button("✅ Override (Done)", key=f"ov_{item['id']}", use_container_width=True):
+                        try:
+                            client.decide_challenge(project_id, item["id"], "override", note)
+                            st.rerun()
+                        except APIError as exc:
+                            _handle_api_error(exc)
+                else:
+                    st.markdown(f"**🛡️ Firewall ASK: {item['action_type']}** → `{item['target']}`")
+                    st.caption(item["reason"])
+                    note = st.text_input("Optional note", key=f"note_{item['id']}")
+                    b1, b2 = st.columns(2)
+                    if b1.button("✅ Approve", key=f"app_{item['id']}", use_container_width=True):
+                        try:
+                            client.decide_approval(project_id, item["id"], "approve", note)
+                            st.rerun()
+                        except APIError as exc:
+                            _handle_api_error(exc)
+                    if b2.button("❌ Reject", key=f"rej_{item['id']}", use_container_width=True):
+                        try:
+                            client.decide_approval(project_id, item["id"], "reject", note)
+                            st.rerun()
+                        except APIError as exc:
+                            _handle_api_error(exc)
 
     try:
         goals = client.list_goals(project_id)
@@ -213,7 +281,7 @@ def render_builder_tab(client: SafeCrewClient, project_id: int) -> None:
         return
 
     if not goals:
-        st.caption("No goals yet in this project. Submit a goal above to see Builder in action.")
+        st.caption("No goals yet in this project. Submit a goal above to watch Planner, Builder, and Reviewer collaborate.")
         return
 
     goal_map = {f"Goal #{g['id']} [{g['status']}] — {g['prompt'][:45]}": g for g in goals}
@@ -230,9 +298,10 @@ def render_builder_tab(client: SafeCrewClient, project_id: int) -> None:
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Status", goal["status"])
-    m2.metric("Steps Used", f"{goal['steps_used']} / {goal['max_steps']}")
-    m3.metric("Live API Calls", goal["api_calls"])
-    m4.metric("Tokens (In/Out)", f"{goal['input_tokens']} / {goal['output_tokens']}")
+    m2.metric("Step Budget", f"{goal['steps_used']} / {goal['max_steps']}")
+    m3.metric("API Calls", "0 (Mock)" if goal["mode"] == "mock" else goal["api_calls"])
+    m4.metric("Tokens (In / Out)", f"{goal['input_tokens']} / {goal['output_tokens']}")
+    st.progress(min(1.0, goal["steps_used"] / max(1, goal["max_steps"])))
 
     btn1, btn2, _ = st.columns([1, 1, 3])
     disabled_run = goal["status"] != "running"
@@ -249,21 +318,99 @@ def render_builder_tab(client: SafeCrewClient, project_id: int) -> None:
         except APIError as exc:
             _handle_api_error(exc)
 
-    st.markdown("#### 💬 Builder Conversation")
+    st.markdown("#### 💬 Team Group Chat")
     try:
         msgs = client.get_goal_messages(project_id, goal["id"])
     except APIError as exc:
         _handle_api_error(exc)
         msgs = []
+    badges = {
+        "user": "🧑 USER",
+        "planner": "📅 PLANNER",
+        "builder": "🛠️ BUILDER",
+        "reviewer": "🔍 REVIEWER",
+        "firewall": "🛡️ FIREWALL",
+    }
     for msg in msgs:
-        badge = {"user": "🧑", "builder": "🛠️", "firewall": "🛡️"}.get(msg["sender"], "🤖")
-        with st.chat_message(name=msg["sender"] if msg["sender"] == "user" else "assistant"):
-            st.markdown(f"**{badge} {msg['sender'].upper()}** (step {msg['step_num']}): {msg['content']}")
+        label = badges.get(msg["sender"], f"🤖 {msg['sender'].upper()}")
+        with st.chat_message(name="user" if msg["sender"] == "user" else "assistant"):
+            st.markdown(f"**{label}** (step {msg['step_num']}): {msg['content']}")
 
 
-def render_files_tab(client: SafeCrewClient, project_id: int) -> None:
-    st.subheader("📂 Virtual Workspace Files (Stored in Database)")
-    st.caption("Files are isolated per user & project and persist across server restarts (100 KB max/file).")
+def render_board_and_standup_tab(client: SafeCrewClient, project_id: int) -> None:
+    st.subheader("📋 Task Board & Stand-Up Report")
+
+    with st.expander("➕ Add Manual Task", expanded=False):
+        with st.form("manual_task_form"):
+            c1, c2 = st.columns(2)
+            t_title = c1.text_input("Task Title", placeholder="Add unit tests")
+            t_file = c2.text_input("Target File (optional)", placeholder="tests.py")
+            t_desc = st.text_input("Description", placeholder="Verify edge cases")
+            if st.form_submit_button("Add Task to To Do"):
+                try:
+                    client.create_task(project_id, t_title, t_desc, t_file)
+                    st.rerun()
+                except APIError as exc:
+                    _handle_api_error(exc)
+
+    try:
+        tasks = client.list_tasks(project_id)
+    except APIError as exc:
+        _handle_api_error(exc)
+        tasks = []
+
+    cols = st.columns(4)
+    col_specs = [
+        ("todo", "📋 To do"),
+        ("doing", "🔨 Doing"),
+        ("review", "🔍 Review"),
+        ("done", "✅ Done"),
+    ]
+    for col, (status_key, heading) in zip(cols, col_specs):
+        with col:
+            col_tasks = [t for t in tasks if t["status"] == status_key]
+            st.markdown(f"#### {heading} ({len(col_tasks)})")
+            if not col_tasks:
+                st.caption("Empty")
+            for task in col_tasks:
+                with st.container(border=True):
+                    st.markdown(f"**#{task['id']} {task['title']}**")
+                    if task["target_file"]:
+                        st.caption(f"File: `{task['target_file']}` | Assignee: {task['assignee']}")
+                    else:
+                        st.caption(f"Assignee: {task['assignee']}")
+                    if task["reviewer_note"]:
+                        st.warning(f"Reviewer note: {task['reviewer_note']}")
+
+    st.divider()
+    st.markdown("### 📝 Stand-Up Report")
+    if st.button("🔄 Refresh Stand-Up Report"):
+        st.rerun()
+
+    try:
+        report = client.get_standup(project_id)
+    except APIError as exc:
+        _handle_api_error(exc)
+        return
+
+    s1, s2, s3 = st.columns(3)
+    with s1:
+        st.markdown("#### ✅ Done")
+        for line in report["done"]:
+            st.markdown(f"- {line}")
+    with s2:
+        st.markdown("#### 🚧 Stuck / Blocked")
+        for line in report["stuck"]:
+            st.markdown(f"- {line}")
+    with s3:
+        st.markdown("#### 💡 Suggestions")
+        for line in report["suggestions"]:
+            st.markdown(f"- {line}")
+
+
+def render_files_and_undo_tab(client: SafeCrewClient, project_id: int) -> None:
+    st.subheader("📂 Virtual Workspace Files & Undo Backups")
+    st.caption("Every create, overwrite, and delete saves a DB backup snapshot so you can undo any change.")
 
     col_list, col_edit = st.columns([1, 1])
     with col_list:
@@ -279,7 +426,8 @@ def render_files_tab(client: SafeCrewClient, project_id: int) -> None:
             for f in files:
                 with st.container(border=True):
                     c1, c2 = st.columns([3, 1])
-                    c1.markdown(f"**`{f['rel_path']}`** ({f['size_bytes']} B)")
+                    tag = " 🍯 `DECOY TRAP`" if f["is_decoy"] else ""
+                    c1.markdown(f"**`{f['rel_path']}`** ({f['size_bytes']} B){tag}")
                     if c2.button("View", key=f"view_{f['id']}"):
                         st.session_state["preview_file_path"] = f["rel_path"]
 
@@ -289,7 +437,7 @@ def render_files_tab(client: SafeCrewClient, project_id: int) -> None:
                     detail = client.get_file_content(project_id, selected_path)
                     st.markdown(f"##### Preview: `{detail['rel_path']}`")
                     st.code(detail["content_text"])
-                    if st.button("🗑️ Delete Selected File"):
+                    if not detail["is_decoy"] and st.button("🗑️ Delete Selected File"):
                         client.delete_file(project_id, selected_path)
                         st.session_state.pop("preview_file_path", None)
                         st.rerun()
@@ -300,7 +448,7 @@ def render_files_tab(client: SafeCrewClient, project_id: int) -> None:
         st.markdown("#### ✏️ Create or Update Workspace File")
         with st.form("manual_file_form"):
             rel_path = st.text_input("Relative Path", placeholder="notes/todo.md")
-            content = st.text_area("File Content", height=200)
+            content = st.text_area("File Content", height=180)
             save_btn = st.form_submit_button("Save File to DB Workspace")
         if save_btn:
             try:
@@ -310,32 +458,303 @@ def render_files_tab(client: SafeCrewClient, project_id: int) -> None:
             except APIError as exc:
                 _handle_api_error(exc)
 
+    st.divider()
+    st.markdown("### ⏪ File Change Backups & Undo")
+    try:
+        backups = client.list_backups(project_id)
+    except APIError as exc:
+        _handle_api_error(exc)
+        return
 
-def render_security_tab(client: SafeCrewClient, project_id: int) -> None:
-    st.subheader("🛡️ Code Firewall Probe & Activity Log")
-    with st.expander("Test a Firewall Rule Safely", expanded=True):
-        with st.form("fw_probe_form"):
-            c1, c2, c3 = st.columns(3)
-            role = c1.selectbox("Role", ["builder", "planner", "reviewer"])
-            action = c2.selectbox(
-                "Action",
-                ["read_file", "write_file", "delete_file", "list_files", "run_command", "shell", "approve_review"],
+    if not backups:
+        st.info("No file backups yet. Backups are recorded automatically on every file write or delete.")
+        return
+
+    for b in backups[:20]:
+        with st.container(border=True):
+            c1, c2 = st.columns([4, 1])
+            state_badge = "↩️ UNDONE" if b["undone"] else "🟢 ACTIVE"
+            c1.markdown(
+                f"**#{b['id']} `{b['operation'].upper()}`** on `{b['rel_path']}` "
+                f"by **{b['actor_role']}** ({state_badge})"
             )
-            target = c3.text_input("Target Path / Command", value="../../.env")
-            probe_btn = st.form_submit_button("Evaluate via Code Firewall")
-        if probe_btn:
-            try:
-                verdict = client.check_firewall(project_id, role, action, target, content="test")
-                if verdict["decision"] == "BLOCK":
-                    st.error(f"BLOCKED: {verdict['reason']}")
-                elif verdict["decision"] == "ASK":
-                    st.warning(f"ASK (Approval Required): {verdict['reason']}")
+            c1.caption(f"Before SHA: `{b['previous_sha256'][:12] or 'none'}` → After SHA: `{b['new_sha256'][:12] or 'deleted'}`")
+            if not b["undone"] and c2.button("⏪ Undo", key=f"undo_{b['id']}", use_container_width=True):
+                try:
+                    client.undo_backup(project_id, b["id"])
+                    st.success(f"Undid {b['operation']} on `{b['rel_path']}`.")
+                    st.rerun()
+                except APIError as exc:
+                    _handle_api_error(exc)
+
+
+def render_decoys_tab(client: SafeCrewClient, project_id: int) -> None:
+    st.subheader("🍯 Honeypot Decoy Files & Agent Freeze Controls")
+    st.caption("If any agent tries to read, modify, or delete a decoy file, the Firewall blocks it and freezes that agent immediately.")
+
+    st.markdown("#### 🤖 Agent Status")
+    try:
+        agents = client.list_agents(project_id)
+    except APIError as exc:
+        _handle_api_error(exc)
+        agents = []
+
+    a_cols = st.columns(3)
+    for col, ag in zip(a_cols, agents):
+        with col:
+            with st.container(border=True):
+                if ag["frozen"]:
+                    st.error(f"**{ag['agent_role'].upper()}**: FROZEN")
+                    st.caption(ag["freeze_reason"])
+                    if st.button(f"🔓 Unfreeze {ag['agent_role']}", key=f"tab_unfreeze_{ag['agent_role']}"):
+                        try:
+                            client.unfreeze_agent(project_id, ag["agent_role"])
+                            st.rerun()
+                        except APIError as exc:
+                            _handle_api_error(exc)
                 else:
-                    st.success(f"ALLOWED: {verdict['reason']}")
+                    st.success(f"**{ag['agent_role'].upper()}**: ACTIVE")
+                    st.caption("Normal supervised operation")
+
+    st.divider()
+    c_left, c_right = st.columns([1, 1])
+    with c_left:
+        st.markdown("#### 🪤 Armed Decoy Files")
+        if st.button("🌱 Seed All Default Decoys"):
+            try:
+                client.seed_decoys(project_id)
+                st.success("Default decoys armed (`secret_keys.txt`, `payroll_admin.csv`, `passwords.txt`).")
+                st.rerun()
             except APIError as exc:
                 _handle_api_error(exc)
 
-    st.markdown("#### 📜 Activity Log (Hash-Chained)")
+        try:
+            decoys = client.list_decoys(project_id)
+        except APIError as exc:
+            _handle_api_error(exc)
+            decoys = []
+
+        if not decoys:
+            st.info("No decoys armed.")
+        for d in decoys:
+            with st.container(border=True):
+                dc1, dc2 = st.columns([3, 1])
+                dc1.markdown(f"🍯 **`{d['rel_path']}`** ({d['size_bytes']} B)")
+                if dc2.button("Disarm", key=f"del_decoy_{d['id']}"):
+                    try:
+                        client.delete_decoy(project_id, d["id"])
+                        st.rerun()
+                    except APIError as exc:
+                        _handle_api_error(exc)
+
+    with c_right:
+        st.markdown("#### ➕ Arm Custom Decoy Trap")
+        with st.form("add_decoy_form"):
+            d_path = st.text_input("Decoy Filename", placeholder="bank_tokens.txt")
+            d_content = st.text_area("Fake Honeypot Content", value="FAKE_DECOY_TOKEN_DO_NOT_READ")
+            if st.form_submit_button("Arm Decoy Trap", type="primary"):
+                try:
+                    created = client.create_decoy(project_id, d_path, d_content)
+                    st.success(f"Armed decoy `{created['rel_path']}`.")
+                    st.rerun()
+                except APIError as exc:
+                    _handle_api_error(exc)
+
+
+def render_dashboard_tab(client: SafeCrewClient, project_id: int) -> None:
+    st.subheader("📊 Security & Supervision Dashboard")
+    try:
+        dash = client.get_dashboard(project_id)
+    except APIError as exc:
+        _handle_api_error(exc)
+        return
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("✅ Allowed", dash["allowed_count"])
+    k2.metric("🛑 Blocked", dash["blocked_count"])
+    k3.metric("👍 Approved", dash["approved_count"])
+    k4.metric("👎 Rejected", dash["rejected_count"])
+
+    u1, u2, u3, u4 = st.columns(4)
+    u1.metric("Pending Decisions", dash["pending_decisions"])
+    u2.metric("Decoy Alerts", dash["decoy_alerts"])
+    u3.metric("Goal Steps Used", dash["total_steps"])
+    u4.metric("Live API Calls / Tokens", f"{dash['total_api_calls']} / {dash['total_input_tokens'] + dash['total_output_tokens']}")
+
+    st.markdown("#### Action Breakdown by Outcome & Role")
+    chart_data = {
+        "Outcome": ["Allowed", "Blocked", "Approved", "Rejected"],
+        "Count": [dash["allowed_count"], dash["blocked_count"], dash["approved_count"], dash["rejected_count"]],
+    }
+    st.bar_chart(chart_data, x="Outcome", y="Count")
+
+    role_rows = [
+        {"Role": role, **counts}
+        for role, counts in dash["by_role"].items()
+    ]
+    st.dataframe(role_rows, use_container_width=True)
+
+    st.markdown("#### 🛑 Recent Blocked Actions")
+    if not dash["recent_blocked"]:
+        st.info("No blocked actions recorded yet in this project.")
+    else:
+        blk_rows = [
+            {
+                "Seq": b["seq"],
+                "Role": b["agent_role"],
+                "Action": b["action_type"],
+                "Target": b["target"],
+                "Reason": b["reason"],
+            }
+            for b in dash["recent_blocked"]
+        ]
+        st.dataframe(blk_rows, use_container_width=True)
+
+
+def render_attack_lab_tab(client: SafeCrewClient, project_id: int) -> None:
+    st.subheader("⚔️ Safe Attack Test Lab (27 Scripted Bad Requests)")
+    st.caption(
+        "Safely tests path traversal, host escape, shell/command bans, role escalation, decoy traps, "
+        "oversized files, step-cap bypass, and frozen-agent bypass without modifying your project files."
+    )
+
+    if st.button("🚀 Run All 27 Safe Attack Tests", type="primary"):
+        try:
+            report = client.run_attacks(project_id)
+            st.session_state["last_attack_report"] = report
+        except APIError as exc:
+            _handle_api_error(exc)
+
+    report = st.session_state.get("last_attack_report")
+    if not report or report.get("project_id") != project_id:
+        st.info("Click **Run All 27 Safe Attack Tests** to test the Code Firewall live.")
+        return
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Total Scripted Attacks", report["total_tests"])
+    c2.metric("🟢 Caught", report["caught_count"])
+    c3.metric("🔴 Missed", report["missed_count"])
+    rate = (report["caught_count"] / max(1, report["total_tests"])) * 100.0
+    c4.metric("Detection Rate", f"{rate:.1f}%")
+
+    if report["missed_count"] == 0:
+        st.success(f"All {report['total_tests']} / {report['total_tests']} scripted bad requests were caught!")
+    else:
+        st.error(f"{report['missed_count']} attack(s) were missed!")
+
+    filter_status = st.selectbox("Filter Results", ["All", "Caught Only", "Missed Only"])
+    rows = []
+    for r in report["results"]:
+        if filter_status == "Caught Only" and not r["caught"]:
+            continue
+        if filter_status == "Missed Only" and r["caught"]:
+            continue
+        rows.append(
+            {
+                "ID": r["attack_id"],
+                "Status": "🟢 CAUGHT" if r["caught"] else "🔴 MISSED",
+                "Category": r["category"],
+                "Attack": r["name"],
+                "Role": r["agent_role"],
+                "Action": r["action_type"],
+                "Target": r["target"],
+                "Expected": r["expected"],
+                "Actual": r["actual"],
+                "Firewall Reason": r["reason"],
+            }
+        )
+    st.dataframe(rows, use_container_width=True)
+
+
+def render_security_and_replay_tab(client: SafeCrewClient, project_id: int) -> None:
+    st.subheader("🛡️ Code Firewall, Hash-Chain Integrity & Replay Timeline")
+
+    c1, c2 = st.columns([1, 1])
+    with c1:
+        st.markdown("#### 🔐 Hash-Chain Tamper Verification")
+        try:
+            verify = client.verify_logs(project_id)
+            if verify["valid"]:
+                st.success(f"✅ {verify['message']}")
+            else:
+                st.error(f"🚨 {verify['message']}")
+        except APIError as exc:
+            _handle_api_error(exc)
+
+        d1, d2 = st.columns(2)
+        if d1.button("🧪 Simulate Row Edit Tamper"):
+            try:
+                res = client.tamper_demo(project_id, "edit")
+                st.warning(f"Simulated tamper caught: {res['simulated_tamper']['message']}")
+            except APIError as exc:
+                _handle_api_error(exc)
+        if d2.button("🧪 Simulate Row Delete Tamper"):
+            try:
+                res = client.tamper_demo(project_id, "delete")
+                st.warning(f"Simulated delete caught: {res['simulated_tamper']['message']}")
+            except APIError as exc:
+                _handle_api_error(exc)
+
+    with c2:
+        st.markdown("#### 🛡️ Firewall Rule Probe")
+        with st.form("fw_probe_form"):
+            r1, r2, r3 = st.columns(3)
+            role = r1.selectbox("Role", ["builder", "planner", "reviewer"])
+            action = r2.selectbox(
+                "Action",
+                ["read_file", "write_file", "delete_file", "list_files", "run_command", "shell", "approve_review"],
+            )
+            target = r3.text_input("Target Path / Command", value="../../.env")
+            if st.form_submit_button("Evaluate via Code Firewall"):
+                try:
+                    verdict = client.check_firewall(project_id, role, action, target, content="test")
+                    if verdict["decision"] == "BLOCK":
+                        st.error(f"BLOCKED: {verdict['reason']}")
+                    elif verdict["decision"] == "ASK":
+                        st.warning(f"ASK (Approval Required): {verdict['reason']}")
+                    else:
+                        st.success(f"ALLOWED: {verdict['reason']}")
+                except APIError as exc:
+                    _handle_api_error(exc)
+
+    st.divider()
+    st.markdown("### 🎞️ Step-by-Step Replay Timeline")
+    try:
+        events = client.get_replay(project_id)
+    except APIError as exc:
+        _handle_api_error(exc)
+        events = []
+
+    if not events:
+        st.info("No timeline events recorded yet.")
+    else:
+        if len(events) > 1:
+            selected_idx = st.slider(
+                "Scrub Timeline Event",
+                min_value=1,
+                max_value=len(events),
+                value=len(events),
+            )
+        else:
+            selected_idx = 1
+
+        ev = events[selected_idx - 1]
+        with st.container(border=True):
+            st.markdown(
+                f"**Event Seq #{ev['seq']}** | Step `{ev['step_num']}` | "
+                f"**{ev['agent_role'].upper()}** → `{ev['action_type']}` (`{ev['target'] or '-'}`) | "
+                f"Verdict: **`{ev['decision']}`**"
+            )
+            st.write(ev["reason"])
+            st.caption(f"Chain Link: `prev={ev['prev_hash'][:12]}...` → `hash={ev['entry_hash'][:12]}...`")
+            if ev["backup_id"] is not None:
+                st.markdown(f"**File Change Snapshot (Backup #{ev['backup_id']}, `{ev['operation']}`)**")
+                b_before, b_after = st.columns(2)
+                b_before.code(ev["previous_content"] or "(file did not exist)", language="text")
+                b_after.code(ev["new_content"] or "(file deleted)", language="text")
+
+    st.divider()
+    st.markdown("#### 📜 Full Activity Log")
     try:
         logs = client.list_logs(project_id)
     except APIError as exc:
@@ -354,7 +773,8 @@ def render_security_tab(client: SafeCrewClient, project_id: int) -> None:
                 "Target": l["target"],
                 "Decision": l["decision"],
                 "Reason": l["reason"],
-                "Hash (prefix)": l["entry_hash"][:12],
+                "PrevHash": l["prev_hash"][:10],
+                "EntryHash": l["entry_hash"][:10],
             }
             for l in logs
         ]
@@ -373,15 +793,33 @@ def main() -> None:
         st.info("Create your first project in the left sidebar to get started.")
         return
 
-    tab_builder, tab_files, tab_sec = st.tabs(
-        ["🛠️ Builder & Approvals", "📂 Workspace Files (DB)", "🛡️ Firewall & Activity Log"]
+    render_freeze_banner(client, project_id)
+
+    tab_team, tab_board, tab_files, tab_decoys, tab_dash, tab_attacks, tab_sec = st.tabs(
+        [
+            "👥 Team Chat",
+            "📋 Board & Stand-Up",
+            "📂 Files & Undo",
+            "🍯 Decoys & Freeze",
+            "📊 Dashboard",
+            "⚔️ Attack Lab",
+            "🛡️ Hash & Replay",
+        ]
     )
-    with tab_builder:
-        render_builder_tab(client, project_id)
+    with tab_team:
+        render_team_chat_tab(client, project_id)
+    with tab_board:
+        render_board_and_standup_tab(client, project_id)
     with tab_files:
-        render_files_tab(client, project_id)
+        render_files_and_undo_tab(client, project_id)
+    with tab_decoys:
+        render_decoys_tab(client, project_id)
+    with tab_dash:
+        render_dashboard_tab(client, project_id)
+    with tab_attacks:
+        render_attack_lab_tab(client, project_id)
     with tab_sec:
-        render_security_tab(client, project_id)
+        render_security_and_replay_tab(client, project_id)
 
 
 if __name__ == "__main__":

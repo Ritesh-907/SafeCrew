@@ -179,3 +179,54 @@ class AgentState(Base):
     frozen: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     freeze_reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
     frozen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class GoalConfig(Base):
+    __tablename__ = "goal_configs"
+
+    goal_id: Mapped[int] = mapped_column(
+        ForeignKey("goals.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True, nullable=False)
+    workflow: Mapped[str] = mapped_column(String(16), default="team", nullable=False)
+    simulate_challenge: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+
+class Task(Base):
+    __tablename__ = "tasks"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True, nullable=False)
+    goal_id: Mapped[int | None] = mapped_column(ForeignKey("goals.id", ondelete="CASCADE"), index=True, nullable=True)
+    title: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    target_file: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="todo", nullable=False)
+    assignee: Mapped[str] = mapped_column(String(32), default="builder", nullable=False)
+    reviewer_note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class FileBackup(Base):
+    __tablename__ = "file_backups"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True, nullable=False)
+    goal_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    step_num: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    log_seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    rel_path: Mapped[str] = mapped_column(String(255), nullable=False)
+    operation: Mapped[str] = mapped_column(String(32), nullable=False)
+    existed_before: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    previous_content: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    previous_sha256: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    new_content: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    new_sha256: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    actor_role: Mapped[str] = mapped_column(String(32), default="builder", nullable=False)
+    undone: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    undone_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
